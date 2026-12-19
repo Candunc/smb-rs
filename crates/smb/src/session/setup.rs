@@ -132,25 +132,32 @@ where
 
             // The final response is signed. Install keys after hashing the request,
             // even if SSPI still needs that response's SPNEGO MIC to complete.
-            // TODO: Success on the first setup response remains unsupported. A new
-            // session needs the server-assigned ID before we can register its state,
-            // install the channel, and validate the signed success response. Supporting
-            // that flow requires deferred signature validation after reading the ID;
-            // until then, fail explicitly before sending a request we cannot validate.
             let expecting_final_exchange = self.expected_setup_status()? == Status::Success;
-            if expecting_final_exchange && self.session_state.is_none() {
-                return Err(Error::InvalidState(
-                    "Session keys became available before a session ID was assigned.".into(),
-                ));
-            }
+            // Single-leg exchanges (e.g. Kerberos) produce the final token and the
+            // session key before the server assigned any session ID. The request
+            // cannot be signed yet; we send it, then register the session state and
+            // install the channel from the response, and verify that response's
+            // signature immediately afterwards (deferred validation below).
+            let first_leg_success = expecting_final_exchange && self.session_state.is_none();
 
             let request = self.send_setup_request(token).await?;
-            if expecting_final_exchange {
+            if expecting_final_exchange && !first_leg_success {
                 self.preauth_hash = self.preauth_hash.take().unwrap().finish().into();
                 self.make_channel().await?;
             }
 
-            let response = self.receive_setup_response(request.msg_id).await?;
+            let mut response = self
+                .receive_setup_response(request.msg_id, first_leg_success)
+                .await?;
+            if first_leg_success {
+                let session_id = response.message.header.session_id;
+                log::trace!("Creating session state with id {session_id} (single-leg setup).");
+                self.preauth_hash = self.preauth_hash.take().unwrap().finish().into();
+                self.set_session(T::init_session(self, session_id).await?)
+                    .await?;
+                self.make_channel().await?;
+                self.validate_deferred_signature(&mut response).await?;
+            }
             self.validate_setup_response(&response)?;
             self.last_setup_response = Some(response.message.content.to_sessionsetup()?);
 
@@ -188,6 +195,52 @@ where
                 "SSPI completed authentication without a session key.".into(),
             )),
         }
+    }
+
+    /// Verifies the SMB signature of a success response that arrived before the
+    /// channel could be installed (single-leg session setup). Must be called
+    /// right after `make_channel()` for the very same response.
+    async fn validate_deferred_signature(
+        &self,
+        response: &mut IncomingMessage,
+    ) -> crate::Result<()> {
+        if response.message.header.signature == 0 {
+            // Unsigned success responses are rejected structurally by
+            // `validate_setup_response` (unless guest/null); nothing to verify here.
+            // Note: some servers (Samba) omit the SMB2_FLAGS_SIGNED bit on
+            // asynchronous responses even though the message is signed, so the
+            // signature field — not the flag — is the reliable indicator.
+            return Ok(());
+        }
+        let mut signer = {
+            let session = self
+                .session_state
+                .as_ref()
+                .ok_or_else(|| Error::InvalidState("Missing session state.".into()))?
+                .read()
+                .await?;
+            session
+                .channel
+                .as_ref()
+                .ok_or_else(|| Error::InvalidState("Channel was not installed.".into()))?
+                .signer()?
+                .clone()
+        };
+        let mut header = response.message.header.clone();
+        let result = signer.verify_signature(&mut header, &response.raw);
+        if result.is_ok() {
+            // A signature that verifies under the new session key is proof the
+            // response was signed, regardless of the flag. Samba does not set
+            // SMB2_FLAGS_SIGNED on these asynchronous single-leg responses
+            // (same family as the ksmbd compat in the message transformer),
+            // and MS-SMB2 3.2.4.1 keys the requirement off the request anyway.
+            response.form.signed = true;
+        }
+        log::debug!(
+            "Deferred signature check for single-leg setup response: {}",
+            if result.is_ok() { "verified" } else { "FAILED" }
+        );
+        result
     }
 
     fn validate_setup_response(&self, response: &IncomingMessage) -> crate::Result<()> {
@@ -273,10 +326,15 @@ where
         Ok(())
     }
 
-    async fn receive_setup_response(&mut self, for_msg_id: u64) -> crate::Result<IncomingMessage> {
+    async fn receive_setup_response(
+        &mut self,
+        for_msg_id: u64,
+        allow_deferred_validation: bool,
+    ) -> crate::Result<IncomingMessage> {
         let expected_status = self.expected_setup_status()?;
         let expected_statuses = [expected_status];
         let roptions = ReceiveOptions::default()
+            .with_allow_async(true)
             .with_status(&expected_statuses)
             .with_cmd(Some(smb_msg::Command::SessionSetup))
             .with_msg_id(for_msg_id);
@@ -290,8 +348,9 @@ where
                 .await?
                 .channel
                 .is_some();
-        let skip_security_validation =
-            expected_status == Status::MoreProcessingRequired && !channel_set_up;
+        let skip_security_validation = (expected_status == Status::MoreProcessingRequired
+            && !channel_set_up)
+            || allow_deferred_validation;
         if let Some(handler) = &self.handler {
             log::trace!(
                 "setup loop: receiving with channel handler; skip_security_validation={skip_security_validation}"
@@ -350,7 +409,7 @@ where
         Ok(())
     }
 
-    fn session_key(&self) -> crate::Result<KeyToDerive> {
+    fn session_key(&self) -> crate::Result<Vec<u8>> {
         self.authenticator.session_key()
     }
 
@@ -386,16 +445,22 @@ pub(crate) trait SessionSetupProperties {
         T: SessionSetupProperties;
 
     fn _make_default_request(buffer: Vec<u8>, dfs: bool) -> OutgoingMessage {
-        OutgoingMessage::new(
+        let mut msg = OutgoingMessage::new(
             SessionSetupRequest::new(
                 buffer,
-                SessionSecurityMode::new().with_signing_enabled(true),
+                // MS-SMB2 2.2.1.1: bit 0 of this field is *BINDING*, not
+                // "signing enabled". We require session signing (bit 1) and must
+                // not claim a session binding.
+                SessionSecurityMode::new().with_signing_required(true),
                 SetupRequestFlags::new(),
                 NegotiateCapabilities::new().with_dfs(dfs),
             )
             .into(),
         )
-        .with_return_raw_data(true)
+        .with_return_raw_data(true);
+        // SESSION_SETUP is always a synchronous command: it must not carry
+        // SMB2_FLAGS_ASYNC_COMMAND (the server rejects it as invalid parameter).
+        msg
     }
 
     async fn make_request<T>(

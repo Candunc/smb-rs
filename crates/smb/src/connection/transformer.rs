@@ -362,22 +362,47 @@ impl Transformer {
 
         // Verify signature (if required, according to the spec)
         let session_id = message.header.session_id;
-        let mut signer = self
-            ._with_channel(session_id, |session| {
-                let channel_info = session
-                    .channel
-                    .as_ref()
-                    .ok_or(crate::Error::TranformFailed(TransformError {
-                        outgoing: false,
-                        phase: TransformPhase::SignVerify,
-                        session_id: Some(session_id),
-                        why: "Message is required to be signed, but no channel is set up!",
-                        msg_id: Some(message.header.message_id),
-                    }))?;
-
-                Ok(channel_info.signer()?.clone())
-            })
-            .await?;
+        let mut signer = {
+            let sessions = self.sessions.read().await?;
+            match sessions.get(&session_id) {
+                Some(session) => {
+                    let session = session.read().await?;
+                    let channel_info =
+                        session
+                            .channel
+                            .as_ref()
+                            .ok_or(crate::Error::TranformFailed(TransformError {
+                                outgoing: false,
+                                phase: TransformPhase::SignVerify,
+                                session_id: Some(session_id),
+                                why: "Message is required to be signed, but no channel is set up!",
+                                msg_id: Some(message.header.message_id),
+                            }))?;
+                    channel_info.signer()?.clone()
+                }
+                None if message.header.command == smb_msg::Command::SessionSetup
+                    && message.header.status == Status::Success as u32 =>
+                {
+                    // Single-leg session setup success (e.g. Kerberos): the server
+                    // assigns the session ID in this very response, so the session
+                    // (and its channel) cannot be registered yet. Accept the wire
+                    // form here; the setup path installs the channel and verifies
+                    // this response's signature immediately before trusting it.
+                    // See SessionSetup::validate_deferred_signature.
+                    log::debug!(
+                        "Deferring signature verification for first-leg session setup response #{}.",
+                        message.header.message_id
+                    );
+                    form.signed = true;
+                    return Ok(());
+                }
+                None => {
+                    return Err(crate::Error::InvalidState(format!(
+                        "Session {session_id} not found!",
+                    )));
+                }
+            }
+        };
 
         signer.verify_signature(&mut message.header, raw)?;
         log::debug!(

@@ -76,13 +76,16 @@ impl Authenticator {
         }
     }
 
-    pub fn session_key(&self) -> crate::Result<[u8; 16]> {
-        // Use the first 16 bytes of the session key.
+    pub fn session_key(&self) -> crate::Result<Vec<u8>> {
+        // The complete session key is the derivation input (MS-SMB2 2.2.6 / 3.1.1.4):
+        // Kerberos sub-session keys are commonly longer than 16 bytes (AES-256 = 32),
+        // and peers derive from the full key.
         let key_info = self.ssp.query_context_session_key()?;
-        let k = key_info.session_key.as_ref().get(..16).ok_or_else(|| {
-            Error::InvalidState("SSPI session key is shorter than 16 bytes.".into())
-        })?;
-        Ok(k.try_into().unwrap())
+        let k = key_info.session_key.as_ref();
+        if k.is_empty() {
+            return Err(Error::InvalidState("SSPI session key is empty.".into()));
+        }
+        Ok(k.to_vec())
     }
 
     fn make_sspi_target_name(server_fqdn: &str) -> String {
@@ -91,11 +94,13 @@ impl Authenticator {
 
     fn get_context_requirements() -> ClientRequestFlags {
         // Note: ClientRequestFlags::USE_SESSION_KEY breaks on Kerberos-only samba servers
+        // Note: MUTUAL_AUTH must stay OFF against gensec_gssapi servers: an AP-REP makes
+        // Heimdal set an acceptor subkey and use IT as the SMB signing key, which a
+        // non-AEAP client cannot observe. Without mutual auth the server keeps using the
+        // initiator subkey (the client's own), and signing agrees.
         ClientRequestFlags::DELEGATE
-            | ClientRequestFlags::MUTUAL_AUTH
             | ClientRequestFlags::INTEGRITY
             | ClientRequestFlags::FRAGMENT_TO_FIT
-            | ClientRequestFlags::USE_SESSION_KEY
     }
 
     const SSPI_REQ_DATA_REPRESENTATION: DataRepresentation = DataRepresentation::Native;

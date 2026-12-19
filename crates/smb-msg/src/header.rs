@@ -255,9 +255,9 @@ pub struct HeaderFlags {
     /// Message is signed.
     pub signed: bool,
     /// Priority mask for quality of service.
-    pub priority_mask: B3,
+    pub priority_mask: B2,
     #[skip]
-    __: B21,
+    __: B22,
     /// Request is a DFS operation.
     pub dfs_operation: bool,
     /// Request is a replay operation for resilient handles.
