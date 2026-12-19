@@ -90,11 +90,24 @@ impl Authenticator {
     }
 
     fn get_context_requirements() -> ClientRequestFlags {
+        // NOTE: do NOT add `ClientRequestFlags::USE_SESSION_KEY` here.
+        //
+        // sspi's Kerberos client interprets that flag per MS-KILE as
+        // "user-to-user via LocalKDC": instead of performing a normal
+        // AS-REQ/TGS-REQ exchange, it emits a TGT-REQ inside the first
+        // SPNEGO token and expects the *target server* to relay it to a
+        // LocalKDC. Windows servers can do that relay; Samba (and most
+        // non-Windows servers) cannot and answer SESSION_SETUP with
+        // LOGON_FAILURE (0xC000006D).
+        //
+        // The session key needed for SMB3 signing is still available:
+        // `Sspi::query_context_session_key()` on the Kerberos client is
+        // not gated on this flag and returns the context key once the
+        // AP exchange completes. NTLM ignores the flag entirely.
         ClientRequestFlags::DELEGATE
             | ClientRequestFlags::MUTUAL_AUTH
             | ClientRequestFlags::INTEGRITY
             | ClientRequestFlags::FRAGMENT_TO_FIT
-            | ClientRequestFlags::USE_SESSION_KEY
     }
 
     const SSPI_REQ_DATA_REPRESENTATION: DataRepresentation = DataRepresentation::Native;
