@@ -254,10 +254,10 @@ pub struct HeaderFlags {
     pub related_operations: bool,
     /// Message is signed.
     pub signed: bool,
-    /// Priority mask for quality of service.
-    pub priority_mask: B2,
+    /// Priority mask for quality of service (MS-SMB2 2.2.1.2: 0x00000070, three bits).
+    pub priority_mask: B3,
     #[skip]
-    __: B22,
+    __: B21,
     /// Request is a DFS operation.
     pub dfs_operation: bool,
     /// Request is a replay operation for resilient handles.
