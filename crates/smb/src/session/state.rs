@@ -7,7 +7,7 @@ use crate::dialects::DialectImpl;
 use crate::connection::connection_info::ConnectionInfo;
 use crate::connection::preauth_hash::PreauthHashValue;
 use crate::crypto::{
-    CryptoError, DerivedKey, KeyToDerive, kbkdf_hmacsha256, make_encrypting_algo, make_signing_algo,
+    CryptoError, DerivedKey, kbkdf_hmacsha256, make_encrypting_algo, make_signing_algo,
 };
 use smb_msg::{Dialect, EncryptionCipher, SessionFlags, SigningAlgorithmId};
 
@@ -34,7 +34,7 @@ impl SessionAlgosFactory {
     const NO_PREAUTH_HASH_DERIVE_ENCRYPT_C2S_CTX: &'static [u8] = b"ServerIn \x00";
 
     pub fn new_session(
-        session_key: &KeyToDerive,
+        session_key: &[u8],
         preauth_hash: &Option<PreauthHashValue>,
         info: &ConnectionInfo,
     ) -> crate::Result<SessionAlgos> {
@@ -65,7 +65,7 @@ impl SessionAlgosFactory {
     }
 
     pub fn new_channel(
-        channel_session_key: &KeyToDerive,
+        channel_session_key: &[u8],
         preauth_hash: &Option<PreauthHashValue>,
         info: &ConnectionInfo,
     ) -> crate::Result<ChannelAlgos> {
@@ -85,7 +85,7 @@ impl SessionAlgosFactory {
     }
 
     fn smb2_make_signer(
-        session_key: &KeyToDerive,
+        session_key: &[u8],
         info: &ConnectionInfo,
     ) -> Result<MessageSigner, CryptoError> {
         debug_assert!(info.negotiation.dialect_rev < Dialect::Smb030);
@@ -96,7 +96,7 @@ impl SessionAlgosFactory {
     }
 
     fn smb3xx_make_ciphers(
-        session_key: &KeyToDerive,
+        session_key: &[u8],
         preauth_hash: &Option<PreauthHashValue>,
         info: &ConnectionInfo,
     ) -> crate::Result<SessionAlgos> {
@@ -243,7 +243,7 @@ pub struct ChannelInfo {
 impl ChannelInfo {
     pub fn new(
         internal_id: u32,
-        channel_session_key: &KeyToDerive,
+        channel_session_key: &[u8],
         preauth_hash: &Option<PreauthHashValue>,
         info: &ConnectionInfo,
     ) -> crate::Result<Self> {
@@ -304,7 +304,7 @@ impl SessionInfo {
     /// Starts the session setup process.
     pub fn setup(
         &mut self,
-        session_key: &KeyToDerive,
+        session_key: &[u8],
         preauth_hash: &Option<PreauthHashValue>,
         info: &ConnectionInfo,
     ) -> crate::Result<()> {
@@ -460,12 +460,12 @@ impl SessionInfo {
 ///
 /// This is relevant for SMB3+ dialects.
 struct KeyDeriver<'a> {
-    session_key: &'a KeyToDerive,
+    session_key: &'a [u8],
 }
 
 impl<'a> KeyDeriver<'a> {
     #[inline]
-    pub fn new(session_key: &'a KeyToDerive) -> Self {
+    pub fn new(session_key: &'a [u8]) -> Self {
         Self { session_key }
     }
 

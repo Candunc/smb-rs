@@ -10,7 +10,6 @@ use crate::connection::worker::Worker;
 use crate::{
     Error,
     connection::ConnectionMessageHandler,
-    crypto::KeyToDerive,
     msg_handler::{
         HandlerReference, IncomingMessage, MessageHandler, OutgoingMessage, ReceiveOptions,
         SendMessageResult,

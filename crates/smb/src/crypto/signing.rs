@@ -4,9 +4,14 @@ use super::CryptoError;
 
 type SigningKey = [u8; 16];
 
+/// AES-based signers require exactly a 16-byte key; HMAC accepts any length.
+fn as_signing_key(key: &[u8]) -> Result<&SigningKey, CryptoError> {
+    key.try_into().map_err(|_| CryptoError::InvalidSigningKeyLength)
+}
+
 pub fn make_signing_algo(
     signing_algorithm: SigningAlgorithmId,
-    signing_key: &SigningKey,
+    signing_key: &[u8],
 ) -> Result<Box<dyn SigningAlgo>, CryptoError> {
     if !SIGNING_ALGOS.contains(&signing_algorithm) {
         return Err(CryptoError::UnsupportedSigningAlgorithm(signing_algorithm));
@@ -22,9 +27,13 @@ pub fn make_signing_algo(
         #[cfg(feature = "sign_hmac")]
         SigningAlgorithmId::HmacSha256 => Ok(hmac_signer::HmacSha256Signer::build(signing_key)),
         #[cfg(feature = "sign_cmac")]
-        SigningAlgorithmId::AesCmac => Ok(cmac_signer::Cmac128Signer::build(signing_key)?),
+        SigningAlgorithmId::AesCmac => {
+            Ok(cmac_signer::Cmac128Signer::build(as_signing_key(signing_key)?)?)
+        }
         #[cfg(feature = "sign_gmac")]
-        SigningAlgorithmId::AesGmac => Ok(gmac_signer::Gmac128Signer::build(signing_key)),
+        SigningAlgorithmId::AesGmac => {
+            Ok(gmac_signer::Gmac128Signer::build(as_signing_key(signing_key)?))
+        }
         #[cfg(not(all(feature = "sign_cmac", feature = "sign_gmac", feature = "sign_hmac")))]
         _ => Err(CryptoError::UnsupportedSigningAlgorithm(signing_algorithm)),
     }
@@ -79,7 +88,7 @@ mod hmac_signer {
     }
 
     impl HmacSha256Signer {
-        pub fn build(signing_key: &SigningKey) -> Box<dyn SigningAlgo> {
+        pub fn build(signing_key: &[u8]) -> Box<dyn SigningAlgo> {
             Box::new(HmacSha256Signer {
                 hmac: Some(HmacSha256::new_from_slice(signing_key).unwrap()),
             })

@@ -457,7 +457,13 @@ impl Connection {
             capabilities
         };
 
-        let security_mode = NegotiateSecurityMode::new().with_signing_enabled(has_signing);
+        // Advertise signing as *required* when we support signing at all: some
+        // servers (Samba) only install the signing context eagerly for
+        // signing-required sessions, and would otherwise answer session setup
+        // (notably single-leg Kerberos) with unsigned responses.
+        let security_mode = NegotiateSecurityMode::new()
+            .with_signing_enabled(has_signing)
+            .with_signing_required(has_signing);
 
         NegotiateRequest {
             security_mode,
@@ -769,13 +775,11 @@ impl ConnectionMessageHandler {
 impl MessageHandler for ConnectionMessageHandler {
     #[maybe_async]
     async fn sendo(&self, mut msg: OutgoingMessage) -> crate::Result<SendMessageResult> {
-        let priority_value = match self.conn_info.get() {
-            Some(neg_info) => match neg_info.negotiation.dialect_rev {
-                Dialect::Smb0311 => 1,
-                _ => 0,
-            },
-            None => 0,
-        };
+        // MS-SMB2: a client may only use non-zero priority when the server
+        // granted the priority capability during negotiate. Do not stamp
+        // priority on requests (Samba rejects ungranted priority with
+        // NT_STATUS_INVALID_PARAMETER).
+        let priority_value = 0u8;
         msg.message.header.flags = msg.message.header.flags.with_priority_mask(priority_value);
 
         let is_cancel = msg.message.content.as_cancel().is_ok();
